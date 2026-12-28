@@ -259,6 +259,102 @@ const List<AiPreset> kAiPresets = <AiPreset>[
   AiPreset('custom', 'مخصص (OpenAI-compatible)', '', '', false),
 ];
 
+// ======================= تخزين آمن =======================
+/// بيحفظ في SharedPreferences، ولو البلجن مش متاح أو وقع بيحفظ في الذاكرة.
+/// عمره ما بيرمي exception، عشان أي فشل في الحفظ ما يوقفش الواجهة.
+class Store {
+  SharedPreferences? _sp;
+  final Map<String, Object?> _mem = <String, Object?>{};
+
+  Future<void> open() async {
+    try {
+      _sp = await SharedPreferences.getInstance();
+    } catch (_) {
+      _sp = null;
+    }
+  }
+
+  T? _get<T>(String key) {
+    final m = _mem[key];
+    if (m is T) return m;
+    try {
+      final v = _sp?.get(key);
+      if (v is T) return v;
+    } catch (_) {}
+    return null;
+  }
+
+  bool? getBool(String k) => _get<bool>(k);
+  int? getInt(String k) => _get<int>(k);
+  double? getDouble(String k) => _get<double>(k);
+  String? getString(String k) => _get<String>(k);
+
+  void setBool(String k, bool v) {
+    _mem[k] = v;
+    try {
+      _sp?.setBool(k, v);
+    } catch (_) {}
+  }
+
+  void setInt(String k, int v) {
+    _mem[k] = v;
+    try {
+      _sp?.setInt(k, v);
+    } catch (_) {}
+  }
+
+  void setDouble(String k, double v) {
+    _mem[k] = v;
+    try {
+      _sp?.setDouble(k, v);
+    } catch (_) {}
+  }
+
+  void setString(String k, String v) {
+    _mem[k] = v;
+    try {
+      _sp?.setString(k, v);
+    } catch (_) {}
+  }
+}
+
+String friendlyError(Object e) {
+  final s = e.toString();
+  if (s.contains('Invalid login credentials')) {
+    return L.t('الإيميل أو الباسورد غلط.', 'Wrong email or password.');
+  }
+  if (s.contains('already registered') || s.contains('already been registered')) {
+    return L.t('الإيميل ده متسجل قبل كده، سجل دخول.', 'This email is already registered. Sign in.');
+  }
+  if (s.contains('Password should be') || (s.contains('password') && s.contains('6'))) {
+    return L.t('الباسورد لازم ٦ حروف على الأقل.', 'Password must be at least 6 characters.');
+  }
+  if (s.contains('SocketException') ||
+      s.contains('Failed host lookup') ||
+      s.contains('ClientException') ||
+      s.contains('TimeoutException') ||
+      s.contains('connection')) {
+    return L.t('مفيش نت. وصّل النت وجرب تاني.', 'No internet. Connect and try again.');
+  }
+  if (s.contains('offline')) {
+    return L.t('مش قادرين نوصل بالسيرفر. اتأكد من النت، أو كمّل من غير حساب.',
+        "We can't reach the server. Check your internet, or continue without an account.");
+  }
+  if (s.contains('canceled')) {
+    return L.t('اتلغى التسجيل.', 'Sign-in cancelled.');
+  }
+  return L.t('حصلت مشكلة، جرب تاني.', 'Something went wrong. Try again.');
+}
+
+void showMsg(BuildContext context, String text) {
+  try {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(text),
+      duration: const Duration(seconds: 3),
+    ));
+  } catch (_) {}
+}
+
 // ======================= حالة التطبيق =======================
 enum SyncState { idle, syncing, ok, offline }
 
@@ -266,7 +362,8 @@ class AppState extends ChangeNotifier {
   AppState._();
   static final AppState i = AppState._();
 
-  late SharedPreferences sp;
+  final Store store = Store();
+  bool localMode = false;
   bool ready = false;
   bool welcomeDone = false;
 
@@ -334,74 +431,89 @@ class AppState extends ChangeNotifier {
 
   // ---------------- التهيئة ----------------
   Future<void> init() async {
-    sp = await SharedPreferences.getInstance();
-    L.en = sp.getBool('lang_en') ?? false;
-    welcomeDone = sp.getBool('welcome') ?? false;
-    firstName = sp.getString('first') ?? '';
-    lastName = sp.getString('last') ?? '';
-    bestDistanceM = sp.getDouble('best_m') ?? 0;
-    totalSteps = sp.getInt('total') ?? 0;
-    unlockedLevel = sp.getInt('level') ?? 0;
-    dailyGoal = sp.getInt('goal') ?? 8000;
-    notifyOn = sp.getBool('notify') ?? true;
-    notifyHour = sp.getInt('notify_hour') ?? 20;
-    profileDone = sp.getBool('profile_done') ?? false;
-    todaySteps = sp.getInt('today') ?? 0;
-    cumulative = sp.getInt('cumulative') ?? -1;
-    dayKey = sp.getString('day') ?? dayKeyOf(DateTime.now());
-    lastSync = sp.getString('last_sync');
-    keyProvider = sp.getString('key_provider') ?? '';
-    keyModel = sp.getString('key_model') ?? '';
-    keyBase = sp.getString('key_base') ?? '';
-    final h = sp.getString('history');
+    try {
+      await store.open();
+      _readPrefs();
+    } catch (_) {}
+    if (kDemo) {
+      _seedDemo();
+      ready = true;
+      notifyListeners();
+      return;
+    }
+    ready = true;
+    notifyListeners();
+    try {
+      await _restoreSession();
+    } catch (_) {}
+    Timer.periodic(const Duration(seconds: 45), (_) {
+      refreshSteps();
+      if (signedIn) syncNow(silent: true);
+    });
+    refreshSteps();
+  }
+
+  void _readPrefs() {
+    L.en = store.getBool('lang_en') ?? false;
+    welcomeDone = store.getBool('welcome') ?? false;
+    firstName = store.getString('first') ?? '';
+    lastName = store.getString('last') ?? '';
+    bestDistanceM = store.getDouble('best_m') ?? 0;
+    totalSteps = store.getInt('total') ?? 0;
+    unlockedLevel = store.getInt('level') ?? 0;
+    dailyGoal = store.getInt('goal') ?? 8000;
+    notifyOn = store.getBool('notify') ?? true;
+    notifyHour = store.getInt('notify_hour') ?? 20;
+    profileDone = store.getBool('profile_done') ?? false;
+    todaySteps = store.getInt('today') ?? 0;
+    cumulative = store.getInt('cumulative') ?? -1;
+    dayKey = store.getString('day') ?? dayKeyOf(DateTime.now());
+    lastSync = store.getString('last_sync');
+    keyProvider = store.getString('key_provider') ?? '';
+    keyModel = store.getString('key_model') ?? '';
+    keyBase = store.getString('key_base') ?? '';
+    final h = store.getString('history');
     if (h != null) {
       try {
         final m = jsonDecode(h) as Map<String, dynamic>;
         history = m.map((k, v) => MapEntry(k, (v as num).toInt()));
       } catch (_) {}
     }
-    final ks = sp.getString('keys');
+    final ks = store.getString('keys');
     if (ks != null) {
       try {
         final m = jsonDecode(ks) as Map<String, dynamic>;
         keys = m.map((k, v) => MapEntry(k, v.toString()));
       } catch (_) {}
     }
+  }
 
-    if (kDemo) {
-      firstName = 'يوسف';
-      lastName = 'سامح';
-      userEmail = 'youssef@example.com';
-      userId = 'demo-user';
-      signedIn = true;
-      profileDone = true;
-      welcomeDone = true;
-      bestDistanceM = 12480;
-      totalSteps = 486320;
-      unlockedLevel = 6;
-      dailyGoal = 10000;
-      todaySteps = 8450;
-      dayKey = dayKeyOf(DateTime.now());
-      final now = DateTime.now();
-      for (int i = 1; i <= 7; i++) {
-        history[dayKeyOf(now.subtract(Duration(days: i)))] =
-            [9800, 11250, 6400, 15200, 7300, 10100, 12500][i - 1];
-      }
-      sync = SyncState.ok;
-      lastSync = 'من دقيقة';
-      ready = true;
-      notifyListeners();
-      return;
+  void _seedDemo() {
+    firstName = 'يوسف';
+    lastName = 'سامح';
+    userEmail = 'youssef@example.com';
+    userId = 'demo-user';
+    signedIn = true;
+    profileDone = true;
+    welcomeDone = true;
+    bestDistanceM = 12480;
+    totalSteps = 486320;
+    unlockedLevel = 6;
+    dailyGoal = 10000;
+    todaySteps = 8450;
+    dayKey = dayKeyOf(DateTime.now());
+    final now = DateTime.now();
+    for (int i = 1; i <= 7; i++) {
+      history[dayKeyOf(now.subtract(Duration(days: i)))] =
+          [9800, 11250, 6400, 15200, 7300, 10100, 12500][i - 1];
     }
+    sync = SyncState.ok;
+    lastSync = L.t('من دقيقة', 'a minute ago');
+  }
 
+  Future<void> afterSupabaseReady() async {
     await _restoreSession();
-    ready = true;
     notifyListeners();
-    Timer.periodic(const Duration(seconds: 45), (_) {
-      refreshSteps();
-      if (signedIn) syncNow(silent: true);
-    });
-    refreshSteps();
   }
 
   Future<void> _restoreSession() async {
@@ -411,6 +523,7 @@ class AppState extends ChangeNotifier {
         signedIn = true;
         userId = s.user.id;
         userEmail = s.user.email ?? '';
+        notifyListeners();
         await pullProfile();
       }
     } catch (_) {}
@@ -419,39 +532,43 @@ class AppState extends ChangeNotifier {
   // ---------------- العدّ ----------------
   Future<void> refreshSteps() async {
     if (kDemo) return;
-    var c = await Native.steps();
-    if (c < 0) {
-      await Future<void>.delayed(const Duration(milliseconds: 900));
-      c = await Native.steps();
-    }
-    if (c < 0) {
-      sensorOk = false;
-      notifyListeners();
-      return;
-    }
-    sensorOk = true;
-    final today = dayKeyOf(DateTime.now());
-    if (dayKey != today) {
-      history[dayKey] = todaySteps;
-      dayKey = today;
-      todaySteps = 0;
-      cumulative = c;
-    } else if (cumulative < 0 || c < cumulative) {
-      cumulative = c;
-    } else {
-      final d = c - cumulative;
-      if (d > 0) {
-        todaySteps += d;
-        totalSteps += d;
-        cumulative = c;
+    try {
+      var c = await Native.steps();
+      if (c < 0) {
+        await Future<void>.delayed(const Duration(milliseconds: 900));
+        c = await Native.steps();
       }
+      if (c < 0) {
+        sensorOk = false;
+        notifyListeners();
+        return;
+      }
+      sensorOk = true;
+      final today = dayKeyOf(DateTime.now());
+      if (dayKey != today) {
+        history[dayKey] = todaySteps;
+        dayKey = today;
+        todaySteps = 0;
+        cumulative = c;
+      } else if (cumulative < 0 || c < cumulative) {
+        cumulative = c;
+      } else {
+        final d = c - cumulative;
+        if (d > 0) {
+          todaySteps += d;
+          totalSteps += d;
+          cumulative = c;
+        }
+      }
+      history[dayKey] = todaySteps;
+      final dist = todayDistanceKm * 1000;
+      if (dist > bestDistanceM) bestDistanceM = dist;
+      _checkLevel();
+      saveLocal();
+      pushWidget();
+    } catch (_) {
+      sensorOk = false;
     }
-    history[dayKey] = todaySteps;
-    final dist = todayDistanceKm * 1000;
-    if (dist > bestDistanceM) bestDistanceM = dist;
-    _checkLevel();
-    await saveLocal();
-    await pushWidget();
     notifyListeners();
   }
 
@@ -469,57 +586,66 @@ class AppState extends ChangeNotifier {
     return v;
   }
 
-  Future<void> pushWidget() async {
-    await Native.saveState({
-      'today': todaySteps,
-      'goal': dailyGoal,
-      'level': unlockedLevel,
-      'name': firstName,
-      'cumulative': cumulative,
-      'day': dayKey,
-      'notify': notifyOn,
-      'hour': notifyHour,
-    });
-    await Native.updateWidget();
+  void pushWidget() {
+    try {
+      Native.saveState({
+        'today': todaySteps,
+        'goal': dailyGoal,
+        'level': unlockedLevel,
+        'name': firstName,
+        'cumulative': cumulative,
+        'day': dayKey,
+        'notify': notifyOn,
+        'hour': notifyHour,
+      });
+      Native.updateWidget();
+    } catch (_) {}
   }
 
-  Future<void> saveLocal() async {
-    await sp.setBool('lang_en', L.en);
-    await sp.setBool('welcome', welcomeDone);
-    await sp.setString('first', firstName);
-    await sp.setString('last', lastName);
-    await sp.setDouble('best_m', bestDistanceM);
-    await sp.setInt('total', totalSteps);
-    await sp.setInt('level', unlockedLevel);
-    await sp.setInt('goal', dailyGoal);
-    await sp.setBool('notify', notifyOn);
-    await sp.setInt('notify_hour', notifyHour);
-    await sp.setBool('profile_done', profileDone);
-    await sp.setInt('today', todaySteps);
-    await sp.setInt('cumulative', cumulative);
-    await sp.setString('day', dayKey);
-    await sp.setString('history', jsonEncode(history));
-    await sp.setString('keys', jsonEncode(keys));
-    await sp.setString('key_provider', keyProvider);
-    await sp.setString('key_model', keyModel);
-    await sp.setString('key_base', keyBase);
-    if (lastSync != null) await sp.setString('last_sync', lastSync!);
+  /// الحفظ عمره ما بيرمي exception، ومش بيتوقف عليه أي تنقل في الواجهة.
+  void saveLocal() {
+    try {
+      store.setBool('lang_en', L.en);
+      store.setBool('welcome', welcomeDone);
+      store.setString('first', firstName);
+      store.setString('last', lastName);
+      store.setDouble('best_m', bestDistanceM);
+      store.setInt('total', totalSteps);
+      store.setInt('level', unlockedLevel);
+      store.setInt('goal', dailyGoal);
+      store.setBool('notify', notifyOn);
+      store.setInt('notify_hour', notifyHour);
+      store.setBool('profile_done', profileDone);
+      store.setInt('today', todaySteps);
+      store.setInt('cumulative', cumulative);
+      store.setString('day', dayKey);
+      store.setString('history', jsonEncode(history));
+      store.setString('keys', jsonEncode(keys));
+      store.setString('key_provider', keyProvider);
+      store.setString('key_model', keyModel);
+      store.setString('key_base', keyBase);
+      final ls = lastSync;
+      if (ls != null) store.setString('last_sync', ls);
+    } catch (_) {}
   }
 
   // ---------------- الحساب ----------------
   Future<void> signInEmail(String email, String password) async {
+    await ensureSupabase();
     final res = await Supabase.instance.client.auth
         .signInWithPassword(email: email.trim(), password: password);
     await _afterAuth(res.user);
   }
 
   Future<void> signUpEmail(String email, String password) async {
+    await ensureSupabase();
     final res = await Supabase.instance.client.auth
         .signUp(email: email.trim(), password: password);
     await _afterAuth(res.user);
   }
 
   Future<void> signInGoogle() async {
+    await ensureSupabase();
     final gsi = GoogleSignIn.instance;
     await gsi.initialize(serverClientId: kGoogleServerClientId);
     final account = await gsi.authenticate(scopeHint: const ['email', 'profile']);
@@ -542,11 +668,17 @@ class AppState extends ChangeNotifier {
   }
 
   Future<void> _afterAuth(User? user) async {
-    if (user == null) throw Exception(L.t('مش عارفين نسجل دخول. جرب تاني.', 'Could not sign in. Try again.'));
+    if (user == null) {
+      throw Exception(L.t('مش عارفين نسجل دخول. جرب تاني.', 'Could not sign in. Try again.'));
+    }
     signedIn = true;
+    localMode = false;
     userId = user.id;
     userEmail = user.email ?? '';
-    await pullProfile();
+    notifyListeners();
+    try {
+      await pullProfile();
+    } catch (_) {}
     notifyListeners();
   }
 
@@ -573,13 +705,16 @@ class AppState extends ChangeNotifier {
         if (rb > bestDistanceM) bestDistanceM = rb;
         if (rt > totalSteps) totalSteps = rt;
         if (rv > unlockedLevel) unlockedLevel = rv;
-        await saveLocal();
+        saveLocal();
       }
       sync = SyncState.ok;
       lastSync = L.t('دلوقتي', 'just now');
     } catch (_) {
       sync = SyncState.offline;
-      if (firstName.isEmpty) needSetup = true;
+      if (firstName.isEmpty) {
+        needSetup = true;
+        profileDone = false;
+      }
     }
     notifyListeners();
   }
@@ -602,7 +737,7 @@ class AppState extends ChangeNotifier {
       });
       sync = SyncState.ok;
       lastSync = L.t('دلوقتي', 'just now');
-      await saveLocal();
+      saveLocal();
     } catch (_) {
       sync = SyncState.offline;
     }
@@ -617,57 +752,64 @@ class AppState extends ChangeNotifier {
       await GoogleSignIn.instance.signOut();
     } catch (_) {}
     signedIn = false;
+    localMode = false;
     userId = '';
     userEmail = '';
+    notifyListeners();
   }
 
   // ---------------- إعدادات ----------------
-  Future<void> setLanguage(bool isEn) async {
+  void setLanguage(bool isEn) {
     L.en = isEn;
-    await saveLocal();
     notifyListeners();
+    saveLocal();
   }
 
-  Future<void> setGoal(int g) async {
+  void setGoal(int g) {
     dailyGoal = g.clamp(1000, 60000);
-    await saveLocal();
-    await pushWidget();
     notifyListeners();
+    saveLocal();
+    pushWidget();
   }
 
-  Future<void> setNotify(bool on, {int? hour}) async {
+  void setNotify(bool on, {int? hour}) {
     notifyOn = on;
     if (hour != null) notifyHour = hour;
-    await saveLocal();
-    await Native.scheduleEvening(notifyHour, 0, notifyOn);
     notifyListeners();
+    saveLocal();
+    try {
+      Native.scheduleEvening(notifyHour, 0, notifyOn);
+    } catch (_) {}
   }
 
-  Future<void> saveProfile(String f, String l, double bestKm) async {
+  void saveProfile(String f, String l, double bestKm) {
     firstName = f.trim();
     lastName = l.trim();
     if (bestKm > 0) bestDistanceM = bestKm * 1000;
     profileDone = true;
     needSetup = false;
-    await saveLocal();
     notifyListeners();
-    await syncNow();
+    saveLocal();
+    pushWidget();
+    syncNow();
   }
 
-  Future<void> saveKey(String providerId, String key, String model, String base) async {
+  void saveKey(String providerId, String key, String model, String base) {
     keys[providerId] = key.trim();
     keyProvider = providerId;
     keyModel = model.trim();
     keyBase = base.trim();
-    await saveLocal();
     notifyListeners();
+    saveLocal();
   }
 
-  Future<void> removeKey(String providerId) async {
+  void removeKey(String providerId) {
     keys.remove(providerId);
-    if (keyProvider == providerId) keyProvider = keys.keys.isNotEmpty ? keys.keys.first : '';
-    await saveLocal();
+    if (keyProvider == providerId) {
+      keyProvider = keys.isNotEmpty ? keys.keys.first : '';
+    }
     notifyListeners();
+    saveLocal();
   }
 
   String get systemPrompt {
@@ -996,7 +1138,14 @@ class GoldButton extends StatelessWidget {
       ],
     );
     return GestureDetector(
-      onTap: onTap,
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap == null
+          ? null
+          : () {
+              try {
+                onTap!();
+              } catch (_) {}
+            },
       child: Container(
         height: height,
         alignment: Alignment.center,
@@ -1085,13 +1234,40 @@ class JrAppBar extends StatelessWidget implements PreferredSizeWidget {
 }
 
 // ======================= نقطة البداية =======================
+bool supabaseReady = false;
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  if (!kDemo) {
-    await Supabase.initialize(url: kSupabaseUrl, anonKey: kSupabaseKey);
-  }
-  await AppState.i.init();
+  // التطبيق بيفتح على طول؛ السيرفر بيكمل تحميل في الخلفية فمفيش شاشة معلقة.
+  try {
+    await AppState.i.init();
+  } catch (_) {}
   runApp(const StepJrApp());
+  if (!kDemo) unawaited(_initSupabase());
+}
+
+Future<void> _initSupabase() async {
+  try {
+    await Supabase.initialize(url: kSupabaseUrl, anonKey: kSupabaseKey)
+        .timeout(const Duration(seconds: 20));
+    supabaseReady = true;
+  } catch (_) {
+    supabaseReady = false;
+  }
+  try {
+    await AppState.i.afterSupabaseReady();
+  } catch (_) {}
+}
+
+/// أي عملية على السيرفر بتستنى لحد ٢٠ ثانية إن السيرفر لسه بيحمل.
+Future<void> ensureSupabase() async {
+  if (kDemo) return;
+  if (supabaseReady) return;
+  final sw = Stopwatch()..start();
+  while (!supabaseReady && sw.elapsed < const Duration(seconds: 20)) {
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+  }
+  if (!supabaseReady) throw Exception('offline');
 }
 
 class StepJrApp extends StatefulWidget {
@@ -1155,7 +1331,11 @@ class _StepJrAppState extends State<StepJrApp> with WidgetsBindingObserver {
                   decoration: TextDecoration.none,
                   decorationColor: Colors.transparent,
                 ),
-                child: child ?? const SizedBox.shrink(),
+                child: Scaffold(
+                  backgroundColor: kBg,
+                  resizeToAvoidBottomInset: true,
+                  body: child ?? const SizedBox.shrink(),
+                ),
               ),
             ),
           ),
@@ -1171,16 +1351,23 @@ class RootGate extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final a = AppState.i;
-    if (!a.ready) {
-      return const JrBg(
-        child: Center(child: GoldText('step jr', size: 26)),
-      );
-    }
-    if (!a.welcomeDone) return const WelcomePage();
-    if (!a.signedIn) return const AuthPage();
-    if (!a.profileDone) return const SetupPage();
-    return const HomePage();
+    // لازم AnimatedBuilder هنا: الشاشة الجذرية بتتبني بـ const، فلو استنينا
+    // إعادة بناء MaterialApp بس، التغيير مش هيوصل للشجرة والشاشة هتفضل واقفة.
+    return AnimatedBuilder(
+      animation: AppState.i,
+      builder: (context, _) {
+        final a = AppState.i;
+        if (!a.ready) {
+          return const JrBg(
+            child: Center(child: GoldText('step jr', size: 26)),
+          );
+        }
+        if (!a.welcomeDone) return WelcomePage();
+        if (!a.signedIn && !a.localMode) return AuthPage();
+        if (!a.profileDone) return SetupPage();
+        return HomePage();
+      },
+    );
   }
 }
 
@@ -1228,10 +1415,10 @@ class WelcomePage extends StatelessWidget {
               const Spacer(flex: 3),
               GoldButton(
                 L.t('ابدأ', 'Start'),
-                onTap: () async {
+                onTap: () {
                   AppState.i.welcomeDone = true;
-                  await AppState.i.saveLocal();
                   AppState.i.notifyAll();
+                  AppState.i.saveLocal();
                 },
               ),
               const SizedBox(height: 18),
@@ -1287,22 +1474,7 @@ class _AuthPageState extends State<AuthPage> {
     }
   }
 
-  String _friendly(Object e) {
-    final s = e.toString();
-    if (s.contains('Invalid login credentials')) {
-      return L.t('الإيميل أو الباسورد غلط.', 'Wrong email or password.');
-    }
-    if (s.contains('already registered') || s.contains('already been registered')) {
-      return L.t('الإيميل ده متسجل قبل كده، سجل دخول.', 'This email is already registered. Sign in.');
-    }
-    if (s.contains('password') && s.contains('6')) {
-      return L.t('الباسورد لازم ٦ حروف على الأقل.', 'Password must be at least 6 characters.');
-    }
-    if (s.contains('SocketException') || s.contains('Failed host lookup') || s.contains('ClientException')) {
-      return L.t('مفيش نت. وصّل النت وجرب تاني.', 'No internet. Connect and try again.');
-    }
-    return L.t('حصلت مشكلة، جرب تاني.', 'Something went wrong. Try again.');
-  }
+  String _friendly(Object e) => friendlyError(e);
 
   @override
   Widget build(BuildContext context) {
@@ -1399,6 +1571,21 @@ class _AuthPageState extends State<AuthPage> {
                 Text(_err!,
                     textAlign: TextAlign.center,
                     style: const TextStyle(color: Color(0xFFFF8A80), fontSize: 13)),
+                const SizedBox(height: 6),
+                TextButton(
+                  onPressed: _busy
+                      ? null
+                      : () {
+                          AppState.i.localMode = true;
+                          AppState.i.notifyAll();
+                        },
+                  child: Text(
+                    L.t('كمّل من غير حساب دلوقتي (بياناتك على الموبايل بس)',
+                        'Continue without an account for now (data stays on this phone)'),
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Color(0xFF8EC5FF), fontSize: 12.5),
+                  ),
+                ),
               ],
               const SizedBox(height: 18),
               GoldButton(
@@ -1491,9 +1678,13 @@ class _SetupPageState extends State<SetupPage> {
                     : () async {
                         setState(() => _busy = true);
                         final best = double.tryParse(_best.text.trim().replaceAll(',', '.')) ?? 0;
-                        await AppState.i.saveProfile(_first.text, _last.text, best);
-                        await AppState.i.pushWidget();
-                        if (mounted) setState(() => _busy = false);
+                        try {
+                          AppState.i.saveProfile(_first.text, _last.text, best);
+                        } catch (e) {
+                          if (mounted) showMsg(context, friendlyError(e));
+                        } finally {
+                          if (mounted) setState(() => _busy = false);
+                        }
                       },
               ),
             ],
@@ -2611,6 +2802,13 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   @override
   Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: AppState.i,
+      builder: (context, _) => _build(context),
+    );
+  }
+
+  Widget _build(BuildContext context) {
     final a = AppState.i;
     final p = a.palette;
     return JrBg(
@@ -2714,11 +2912,11 @@ class _SettingsPageState extends State<SettingsPage> {
                           onTap: () async {
                             await a.syncNow();
                             if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                                content: Text(a.sync == SyncState.ok
-                                    ? L.t('تم الحفظ ✅', 'Saved ✅')
-                                    : L.t('مفيش نت، هنحاول تاني', 'No internet, will retry')),
-                              ));
+                              showMsg(
+                                  context,
+                                  a.sync == SyncState.ok
+                                      ? L.t('تم الحفظ ✅', 'Saved ✅')
+                                      : L.t('مفيش نت، هنحاول تاني', 'No internet, will retry'));
                             }
                           },
                         ),
@@ -3082,8 +3280,16 @@ class ApiKeysPage extends StatelessWidget {
                           });
                           return;
                         }
-                        await AppState.i.saveKey(
-                            preset.id, keyC.text.trim(), modelC.text.trim(), baseC.text.trim());
+                        try {
+                          AppState.i.saveKey(preset.id, keyC.text.trim(),
+                              modelC.text.trim(), baseC.text.trim());
+                        } catch (e) {
+                          setSt(() {
+                            busy = false;
+                            err = friendlyError(e);
+                          });
+                          return;
+                        }
                         if (ctx.mounted) Navigator.of(ctx).pop();
                       },
               ),
